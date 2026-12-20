@@ -61,6 +61,31 @@ DRIVER_BONUS_OVERRIDES = {
     "gasly": -0.05,
 }
 
+CURRENT_GRID_2026 = {
+    "Lando Norris (NOR)": -0.22,
+    "Oscar Piastri (PIA)": -0.18,
+    "George Russell (RUS)": -0.16,
+    "Kimi Antonelli (ANT)": -0.12,
+    "Max Verstappen (VER)": -0.25,
+    "Isack Hadjar (HAD)": -0.08,
+    "Charles Leclerc (LEC)": -0.20,
+    "Lewis Hamilton (HAM)": -0.15,
+    "Alex Albon (ALB)": -0.07,
+    "Carlos Sainz (SAI)": -0.09,
+    "Liam Lawson (LAW)": -0.06,
+    "Arvid Lindblad (LIN)": -0.04,
+    "Fernando Alonso (ALO)": -0.10,
+    "Lance Stroll (STR)": -0.03,
+    "Esteban Ocon (OCO)": -0.05,
+    "Ollie Bearman (BEA)": -0.04,
+    "Nico Hulkenberg (HUL)": -0.05,
+    "Gabriel Bortoleto (BOR)": -0.04,
+    "Valtteri Bottas (BOT)": -0.06,
+    "Sergio Perez (PER)": -0.07,
+    "Pierre Gasly (GAS)": -0.05,
+    "Franco Colapinto (COL)": -0.03,
+}
+
 WEATHER = {
     "Сухо": {
         "base_delta": 0.0,
@@ -127,6 +152,7 @@ STRATEGY_PAIRS = [
 def load_all_f1_data():
     tracks = {}
     drivers = {}
+    drivers_by_season = {}
 
     for year in range(2000, 2027):
         try:
@@ -148,6 +174,8 @@ def load_all_f1_data():
         except Exception:
             pass
 
+        season_drivers = {}
+
         try:
             drivers_url = f"{API_BASE}/{year}/drivers.json?limit=100"
             response = requests.get(drivers_url, timeout=15)
@@ -162,11 +190,17 @@ def load_all_f1_data():
                     f"{driver['givenName']} {driver['familyName']} ({code})"
                 )
                 drivers[driver_id] = display_name
+                season_drivers[display_name] = DRIVER_BONUS_OVERRIDES.get(
+                    driver_id,
+                    0.0,
+                )
 
         except Exception:
             pass
 
-    return tracks, drivers
+        drivers_by_season[year] = season_drivers
+
+    return tracks, drivers, drivers_by_season
 
 
 def build_track_config(tracks_raw):
@@ -685,7 +719,7 @@ def main():
     )
 
     with st.spinner("Загружаю трассы и пилотов 2000–2026..."):
-        tracks_raw, drivers_raw = load_all_f1_data()
+        tracks_raw, drivers_raw, drivers_by_season = load_all_f1_data()
 
     if not tracks_raw or not drivers_raw:
         st.error(
@@ -696,6 +730,9 @@ def main():
 
     tracks = build_track_config(tracks_raw)
     drivers = build_driver_config(drivers_raw)
+    drivers.update(CURRENT_GRID_2026)
+
+    drivers_by_season[2026] = CURRENT_GRID_2026
 
     st.sidebar.header("🌍 Общие настройки")
 
@@ -717,13 +754,27 @@ def main():
     tyre_specs = get_tyre_specs(track, weather_name)
 
     if mode == "Предсказать победителя":
+        season = st.sidebar.selectbox(
+            "Грид какого года:",
+            sorted(drivers_by_season.keys(), reverse=True),
+        )
+
+        selected_grid = drivers_by_season.get(season, {})
+
+        if not selected_grid:
+            st.warning(
+                f"Для сезона {season} нет списка пилотов. "
+                "Выберите другой год."
+            )
+            st.stop()
+
         render_winner_predictor(
             track=track,
-            drivers=drivers,
+            drivers=selected_grid,
             tyre_specs=tyre_specs,
             weather_name=weather_name,
             sc_prob=sc_prob,
-            track_name=selected_track_name,
+            track_name=f"{selected_track_name} • сезон {season}",
         )
     else:
         render_comparison(
