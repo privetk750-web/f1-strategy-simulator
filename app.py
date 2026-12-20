@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import requests
+import plotly.graph_objects as go
 
 st.set_page_config(
     page_title="F1 Strategy Simulator",
