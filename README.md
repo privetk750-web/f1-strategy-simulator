@@ -16,13 +16,13 @@
 
 ## Как запустить локально
 
-Установи зависимости:
+Установите зависимости:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Запусти приложение:
+Запустите приложение:
 
 ```bash
 streamlit run app.py
@@ -75,6 +75,4 @@ streamlit run app.py
 - Matplotlib
 - Jolpica F1 API
 
-## Автор
 
-Кирилл
