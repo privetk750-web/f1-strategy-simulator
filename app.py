@@ -657,8 +657,10 @@ def inject_css():
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
     html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
     .stApp { background: __BG__; color: __TEXT__; }
+    header[data-testid="stHeader"] { background: transparent; height: 0; }
     section[data-testid="stSidebar"] { background: __SIDEBAR__; border-right: 1px solid __BORDER__; }
-    .block-container { padding-top: 1.6rem; padding-bottom: 3rem; max-width: 1280px; }
+    .block-container { padding-top: 3.2rem; padding-bottom: 3rem; max-width: 1280px; }
+    div[data-testid="stHorizontalBlock"] { align-items: center; }
     .hero { padding: 2.2rem 2.4rem; margin-bottom: 1.6rem; border-radius: 24px; background: __CARD__; border: 1px solid __HERO_BORDER__; box-shadow: 0 24px 70px rgba(0,0,0,0.12); }
     .hero-kicker { font-size: 0.78rem; font-weight: 700; letter-spacing: 0.18em; text-transform: uppercase; color: #ff4b45; margin-bottom: 0.7rem; }
     .hero h1 { margin: 0; font-size: clamp(2rem, 4vw, 3.2rem); font-weight: 800; letter-spacing: -0.04em; color: __TEXT__; }
@@ -704,10 +706,7 @@ def inject_css():
 
 
 def render_logo():
-    logo_html = """
-    <div class="f1-logo"><span>F1</span></div>
-    """
-    st.markdown(textwrap.dedent(logo_html), unsafe_allow_html=True)
+    st.markdown('<div class="f1-logo"><span>F1</span></div>', unsafe_allow_html=True)
 
 
 def render_hero():
@@ -799,6 +798,61 @@ def load_season_driver_teams(year):
         return {}
 
 
+@st.cache_data(show_spinner=False)
+def load_circuit_geojson():
+    try:
+        with open("f1-circuits.geojson", "r", encoding="utf-8") as file:
+            return json.load(file)
+    except Exception:
+        return None
+
+
+def extract_track_coordinates(geometry):
+    if not geometry:
+        return None
+    geom_type = geometry.get("type")
+    coordinates = geometry.get("coordinates")
+    if not coordinates:
+        return None
+    if geom_type == "LineString":
+        points = coordinates
+    elif geom_type == "MultiLineString":
+        points = [point for line in coordinates for point in line]
+    elif geom_type == "Polygon":
+        points = coordinates[0]
+    else:
+        return None
+    if len(points) < 3:
+        return None
+    return np.array([[point[0], point[1]] for point in points], dtype=float)
+
+
+def find_track_coordinates(track_name):
+    data = load_circuit_geojson()
+    if not data:
+        return None
+    normalized_track = track_name.lower()
+    for feature in data.get("features", []):
+        properties = feature.get("properties", {})
+        feature_name = str(properties.get("name", "")).lower()
+        if not feature_name:
+            continue
+        if feature_name in normalized_track or normalized_track in feature_name:
+            return extract_track_coordinates(feature.get("geometry"))
+    return None
+
+
+def resample_track(coordinates, points=320):
+    x = coordinates[:, 0]
+    y = coordinates[:, 1]
+    distances = np.sqrt(np.diff(x) ** 2 + np.diff(y) ** 2)
+    cumulative = np.concatenate([[0], np.cumsum(distances)])
+    if cumulative[-1] == 0:
+        return x, y
+    uniform = np.linspace(0, cumulative[-1], points)
+    return np.interp(uniform, cumulative, x), np.interp(uniform, cumulative, y)
+
+
 def build_track_config(tracks_raw):
     config = {}
     for circuit_id, display_name in tracks_raw.items():
@@ -843,19 +897,15 @@ def predict_qualifying(track, drivers, weather_name):
     weather = WEATHER[weather_name]
     soft = get_tyre_specs(track, weather_name)["SOFT"]
     rows = []
-
     for driver_name, driver_bonus in drivers.items():
         _, _, team_name = get_strategy_profile(driver_name)
         quali_time = track["base"] + weather["base_delta"] + driver_bonus + soft["offset"] - 0.4
         rows.append({"Driver": driver_name, "Team": team_name or "—", "QualiTime": round(quali_time, 3)})
-
     rows.sort(key=lambda item: item["QualiTime"])
     leader_time = rows[0]["QualiTime"]
-
     for position, row in enumerate(rows, start=1):
         row["Pos"] = position
         row["Gap"] = round(row["QualiTime"] - leader_time, 3)
-
     return rows
 
 
@@ -865,170 +915,60 @@ def make_stints(compounds, pit_laps, total_laps):
     return list(zip(compounds, lengths))
 
 
-def simulate_stints(
-    track,
-    driver_bonus,
-    tyre_specs_by_weather,
-    stints,
-    weather_name,
-    weather_change=None,
-    sc_lap=None,
-    tyre_mgmt=1.0,
-    pit_loss_mod=1.0,
-    start_position=1,
-    traffic_penalty=0.0,
-    dnf_lap=None,
-):
+def simulate_stints(track, driver_bonus, tyre_specs_by_weather, stints, weather_name, weather_change=None, sc_lap=None, tyre_mgmt=1.0, pit_loss_mod=1.0, start_position=1, traffic_penalty=0.0, dnf_lap=None):
     lap_times = []
     current_lap = 1
-
     for stint_index, (compound, stint_length) in enumerate(stints):
         for age in range(1, stint_length + 1):
             if dnf_lap is not None and current_lap >= dnf_lap:
                 return lap_times
-
             weather_now = weather_name
             if weather_change and current_lap >= weather_change["lap"]:
                 weather_now = weather_change["weather"]
-
             weather = WEATHER[weather_now]
             spec = tyre_specs_by_weather[weather_now][compound]
             fuel_effect = -0.035 * current_lap
             wear = spec["deg"] * age * tyre_mgmt
-
             if age > spec["cliff"]:
                 wear += spec["cliff_pen"] * (age - spec["cliff"]) ** 2
-
             lap_time = track["base"] + weather["base_delta"] + driver_bonus + spec["offset"] + fuel_effect + wear
-
             if start_position > 10 and current_lap <= 10:
-                traffic_factor = (start_position - 10) / 10
-                lap_time += traffic_penalty * traffic_factor
-
+                lap_time += traffic_penalty * ((start_position - 10) / 10)
             if stint_index > 0 and age == 1:
                 is_sc_pit = sc_lap is not None and abs(current_lap - sc_lap) <= 1
                 base_pit_loss = track["pit_loss"] * pit_loss_mod
-                pit_loss = base_pit_loss * 0.5 if is_sc_pit else base_pit_loss
-                lap_time += pit_loss
-
+                lap_time += base_pit_loss * 0.5 if is_sc_pit else base_pit_loss
             lap_times.append(lap_time)
             current_lap += 1
-
     return lap_times
 
 
-def run_monte_carlo(
-    track,
-    driver_bonus,
-    tyre_specs_by_weather,
-    stints,
-    weather_name,
-    sc_prob,
-    weather_change=None,
-    runs=300,
-    seed=42,
-    tyre_mgmt=1.0,
-    pit_loss_mod=1.0,
-    start_position=1,
-    traffic_penalty=0.0,
-    dnf_prob=0.0,
-):
+def run_monte_carlo(track, driver_bonus, tyre_specs_by_weather, stints, weather_name, sc_prob, weather_change=None, runs=300, seed=42, tyre_mgmt=1.0, pit_loss_mod=1.0, start_position=1, traffic_penalty=0.0, dnf_prob=0.0):
     rng = np.random.default_rng(seed)
     total_laps = track["laps"]
     weather = WEATHER[weather_name]
     effective_sc_prob = min(1.0, sc_prob + weather["sc_bonus"])
     times = []
-
     for _ in range(runs):
         sc_lap = int(rng.integers(10, total_laps - 5)) if rng.random() < effective_sc_prob else None
         dnf_lap = int(rng.integers(1, total_laps)) if rng.random() < dnf_prob else None
-
-        lap_times = simulate_stints(
-            track=track,
-            driver_bonus=driver_bonus,
-            tyre_specs_by_weather=tyre_specs_by_weather,
-            stints=stints,
-            weather_name=weather_name,
-            weather_change=weather_change,
-            sc_lap=sc_lap,
-            tyre_mgmt=tyre_mgmt,
-            pit_loss_mod=pit_loss_mod,
-            start_position=start_position,
-            traffic_penalty=traffic_penalty,
-            dnf_lap=dnf_lap,
-        )
-
+        lap_times = simulate_stints(track, driver_bonus, tyre_specs_by_weather, stints, weather_name, weather_change, sc_lap, tyre_mgmt, pit_loss_mod, start_position, traffic_penalty, dnf_lap)
         times.append(np.nan if dnf_lap is not None else sum(lap_times))
-
     return np.array(times)
 
 
-def evaluate_strategy(
-    track,
-    driver_bonus,
-    tyre_specs_by_weather,
-    stints,
-    weather_name,
-    sc_prob,
-    weather_change,
-    start_position,
-    traffic_penalty,
-    dnf_prob=0.0,
-):
-    laps = simulate_stints(
-        track=track,
-        driver_bonus=driver_bonus,
-        tyre_specs_by_weather=tyre_specs_by_weather,
-        stints=stints,
-        weather_name=weather_name,
-        weather_change=weather_change,
-        start_position=start_position,
-        traffic_penalty=traffic_penalty,
-    )
-
-    mc_times = run_monte_carlo(
-        track=track,
-        driver_bonus=driver_bonus,
-        tyre_specs_by_weather=tyre_specs_by_weather,
-        stints=stints,
-        weather_name=weather_name,
-        sc_prob=sc_prob,
-        weather_change=weather_change,
-        start_position=start_position,
-        traffic_penalty=traffic_penalty,
-        dnf_prob=dnf_prob,
-    )
-
-    return {
-        "laps": laps,
-        "total_time": sum(laps),
-        "mc_mean": float(np.nanmean(mc_times)),
-        "mc_std": float(np.nanstd(mc_times)),
-        "mc_times": mc_times,
-    }
+def evaluate_strategy(track, driver_bonus, tyre_specs_by_weather, stints, weather_name, sc_prob, weather_change, start_position, traffic_penalty, dnf_prob=0.0):
+    laps = simulate_stints(track, driver_bonus, tyre_specs_by_weather, stints, weather_name, weather_change, start_position=start_position, traffic_penalty=traffic_penalty)
+    mc_times = run_monte_carlo(track, driver_bonus, tyre_specs_by_weather, stints, weather_name, sc_prob, weather_change, start_position=start_position, traffic_penalty=traffic_penalty, dnf_prob=dnf_prob)
+    return {"laps": laps, "total_time": sum(laps), "mc_mean": float(np.nanmean(mc_times)), "mc_std": float(np.nanstd(mc_times)), "mc_times": mc_times}
 
 
-def find_best_strategy(
-    track,
-    driver_bonus,
-    tyre_specs_by_weather,
-    weather_name,
-    weather_change,
-    start_position,
-    traffic_penalty,
-    tyre_mgmt=1.0,
-    pit_loss_mod=1.0,
-    pit_bias=0,
-    allowed_stops=(1, 2),
-):
+def find_best_strategy(track, driver_bonus, tyre_specs_by_weather, weather_name, weather_change, start_position, traffic_penalty, tyre_mgmt=1.0, pit_loss_mod=1.0, pit_bias=0, allowed_stops=(1, 2)):
     total_laps = track["laps"]
     best_result = None
-
     for compounds in STRATEGY_TEMPLATES:
-        stop_count = len(compounds) - 1
-        if stop_count not in allowed_stops:
+        if len(compounds) - 1 not in allowed_stops:
             continue
-
         if len(compounds) == 2:
             center = total_laps // 2 + pit_bias
             pit_options = [(pit,) for pit in range(max(8, center - 12), min(total_laps - 7, center + 13), 4)]
@@ -1039,103 +979,30 @@ def find_best_strategy(
             for pit1 in range(max(8, center1 - 8), min(total_laps - 20, center1 + 9), 6):
                 for pit2 in range(max(pit1 + 8, center2 - 8), min(total_laps - 7, center2 + 9), 6):
                     pit_options.append((pit1, pit2))
-
         for pit_laps in pit_options:
             stints = make_stints(compounds, pit_laps, total_laps)
-            laps = simulate_stints(
-                track=track,
-                driver_bonus=driver_bonus,
-                tyre_specs_by_weather=tyre_specs_by_weather,
-                stints=stints,
-                weather_name=weather_name,
-                weather_change=weather_change,
-                tyre_mgmt=tyre_mgmt,
-                pit_loss_mod=pit_loss_mod,
-                start_position=start_position,
-                traffic_penalty=traffic_penalty,
-            )
+            laps = simulate_stints(track, driver_bonus, tyre_specs_by_weather, stints, weather_name, weather_change, tyre_mgmt=tyre_mgmt, pit_loss_mod=pit_loss_mod, start_position=start_position, traffic_penalty=traffic_penalty)
             total_time = sum(laps)
-
             if best_result is None or total_time < best_result["total_time"]:
-                best_result = {
-                    "compounds": compounds,
-                    "pit_laps": pit_laps,
-                    "stints": stints,
-                    "laps": laps,
-                    "total_time": total_time,
-                }
-
+                best_result = {"compounds": compounds, "pit_laps": pit_laps, "stints": stints, "laps": laps, "total_time": total_time}
     return best_result
 
 
-def predict_winner(
-    track,
-    drivers,
-    tyre_specs_by_weather,
-    weather_name,
-    weather_change,
-    sc_prob,
-    traffic_penalty,
-    grid_order=None,
-    mc_top_n=5,
-    dnf_prob=0.0,
-):
-    if grid_order:
-        sorted_drivers = [(name, drivers[name]) for name in grid_order if name in drivers]
-    else:
-        sorted_drivers = sorted(drivers.items(), key=lambda item: item[1])
-
+def predict_winner(track, drivers, tyre_specs_by_weather, weather_name, weather_change, sc_prob, traffic_penalty, grid_order=None, mc_top_n=5, dnf_prob=0.0):
+    sorted_drivers = [(name, drivers[name]) for name in grid_order if name in drivers] if grid_order else sorted(drivers.items(), key=lambda item: item[1])
     predictions = []
-
     for grid_position, (driver_name, driver_bonus) in enumerate(sorted_drivers, start=1):
         driver_profile, team_profile, team_name = get_strategy_profile(driver_name)
-        best = find_best_strategy(
-            track=track,
-            driver_bonus=driver_bonus,
-            tyre_specs_by_weather=tyre_specs_by_weather,
-            weather_name=weather_name,
-            weather_change=weather_change,
-            start_position=grid_position,
-            traffic_penalty=traffic_penalty,
-            tyre_mgmt=driver_profile["tyre_mgmt"],
-            pit_loss_mod=team_profile["pit_skill"],
-            pit_bias=team_profile["pit_bias"],
-        )
-
-        predictions.append({
-            "driver": driver_name,
-            "team": team_name or "—",
-            "grid": grid_position,
-            "bonus": driver_bonus,
-            "tyre_mgmt": driver_profile["tyre_mgmt"],
-            "pit_skill": team_profile["pit_skill"],
-            **best,
-        })
-
+        best = find_best_strategy(track, driver_bonus, tyre_specs_by_weather, weather_name, weather_change, grid_position, traffic_penalty, driver_profile["tyre_mgmt"], team_profile["pit_skill"], team_profile["pit_bias"])
+        predictions.append({"driver": driver_name, "team": team_name or "—", "grid": grid_position, "bonus": driver_bonus, "tyre_mgmt": driver_profile["tyre_mgmt"], "pit_skill": team_profile["pit_skill"], **best})
     predictions.sort(key=lambda item: item["total_time"])
-
     for item in predictions[:mc_top_n]:
-        mc_times = run_monte_carlo(
-            track=track,
-            driver_bonus=item["bonus"],
-            tyre_specs_by_weather=tyre_specs_by_weather,
-            stints=item["stints"],
-            weather_name=weather_name,
-            sc_prob=sc_prob,
-            weather_change=weather_change,
-            tyre_mgmt=item["tyre_mgmt"],
-            pit_loss_mod=item["pit_skill"],
-            start_position=item["grid"],
-            traffic_penalty=traffic_penalty,
-            dnf_prob=dnf_prob,
-        )
+        mc_times = run_monte_carlo(track, item["bonus"], tyre_specs_by_weather, item["stints"], weather_name, sc_prob, weather_change, tyre_mgmt=item["tyre_mgmt"], pit_loss_mod=item["pit_skill"], start_position=item["grid"], traffic_penalty=traffic_penalty, dnf_prob=dnf_prob)
         item["mc_mean"] = float(np.nanmean(mc_times))
         item["mc_std"] = float(np.nanstd(mc_times))
-
     for item in predictions[mc_top_n:]:
         item["mc_mean"] = None
         item["mc_std"] = None
-
     return predictions
 
 
@@ -1148,11 +1015,17 @@ def build_track_shape(track_name, points=220):
 
 
 def render_track_map(track_name, total_laps, result_1, result_2, driver_1_name, driver_2_name):
-    x, y = build_track_shape(track_name)
-    points = len(x)
+    coordinates = find_track_coordinates(track_name)
+    if coordinates is not None:
+        x, y = resample_track(coordinates)
+        track_source = "real"
+    else:
+        x, y = build_track_shape(track_name)
+        track_source = "stylized"
 
+    points = len(x)
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=x, y=y, mode="lines", line=dict(color="rgba(255,255,255,0.45)", width=6), name=tr("track_map"), hoverinfo="skip"))
+    fig.add_trace(go.Scatter(x=x, y=y, mode="lines", line=dict(color="rgba(120,120,120,0.65)", width=6), name=tr("track_map"), hoverinfo="skip"))
     fig.add_trace(go.Scatter(x=[x[0]], y=[y[0]], mode="markers", marker=dict(size=16, color="#ff4b45", line=dict(width=2, color="#ffffff")), name=driver_1_name))
     fig.add_trace(go.Scatter(x=[x[0]], y=[y[0]], mode="markers", marker=dict(size=16, color="#4da3ff", line=dict(width=2, color="#ffffff")), name=driver_2_name))
     fig.add_trace(go.Scatter(x=[x[0]], y=[y[0]], mode="markers", marker=dict(size=18, color="#ffffff", symbol="square"), name=tr("start_finish"), hoverinfo="skip"))
@@ -1161,72 +1034,29 @@ def render_track_map(track_name, total_laps, result_1, result_2, driver_1_name, 
     for lap in range(1, total_laps + 1):
         progress = lap / total_laps
         index_1 = int(progress * (points - 1))
-        index_2 = int(min(points - 1, max(0, progress * (points - 1) + 4 * (result_1["total_time"] - result_2["total_time"]) / max(1, result_1["total_time"]))))
-
-        frames.append(go.Frame(
-            data=[
-                go.Scatter(x=[x[index_1]], y=[y[index_1]], mode="markers", marker=dict(size=16, color="#ff4b45", line=dict(width=2, color="#ffffff"))),
-                go.Scatter(x=[x[index_2]], y=[y[index_2]], mode="markers", marker=dict(size=16, color="#4da3ff", line=dict(width=2, color="#ffffff"))),
-            ],
-            traces=[1, 2],
-            name=str(lap),
-        ))
+        offset = 4 * (result_1["total_time"] - result_2["total_time"]) / max(1, result_1["total_time"])
+        index_2 = int(min(points - 1, max(0, progress * (points - 1) + offset)))
+        frames.append(go.Frame(data=[go.Scatter(x=[x[index_1]], y=[y[index_1]], mode="markers", marker=dict(size=16, color="#ff4b45", line=dict(width=2, color="#ffffff"))), go.Scatter(x=[x[index_2]], y=[y[index_2]], mode="markers", marker=dict(size=16, color="#4da3ff", line=dict(width=2, color="#ffffff")))], traces=[1, 2], name=str(lap)))
 
     fig.frames = frames
-
-    fig.update_layout(
-        template=get_chart_template(),
-        title=f"{tr('track_map')}: {track_name.split(' (')[0]}",
-        xaxis=dict(visible=False),
-        yaxis=dict(visible=False, scaleanchor="x", scaleratio=1),
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        height=560,
-        margin=dict(l=20, r=20, t=60, b=20),
-        updatemenus=[dict(type="buttons", showactive=False, buttons=[dict(label=tr("play_race"), method="animate", args=[None, dict(frame=dict(duration=90, redraw=True), transition=dict(duration=0), fromcurrent=True)])])],
-    )
-
+    fig.update_layout(template=get_chart_template(), title=f"{tr('track_map')}: {track_name.split(' (')[0]}", xaxis=dict(visible=False, scaleanchor="y", scaleratio=1), yaxis=dict(visible=False), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=560, margin=dict(l=20, r=20, t=60, b=20), updatemenus=[dict(type="buttons", showactive=False, buttons=[dict(label=tr("play_race"), method="animate", args=[None, dict(frame=dict(duration=90, redraw=True), transition=dict(duration=0), fromcurrent=True)])])])
     st.plotly_chart(fig, use_container_width=True)
-    st.caption("Схема трассы стилизованная.")
+    st.caption("Контур трассы загружен из GeoJSON." if track_source == "real" else "Для этой трассы не найден GeoJSON. Показана стилизованная схема.")
 
 
 def render_strategy_timeline(stints_by_driver, total_laps, title):
     colors = {"SOFT": "#ff4b45", "MEDIUM": "#ffd166", "HARD": "#e8e8e8", "INTERMEDIATE": "#2ecc71", "WET": "#3498db"}
     fig = go.Figure()
     seen_compounds = set()
-
     for driver_name, stints in stints_by_driver.items():
         current_lap = 1
         for compound, stint_length in stints:
             end_lap = current_lap + stint_length - 1
             show_legend = compound not in seen_compounds
             seen_compounds.add(compound)
-
-            fig.add_trace(go.Bar(
-                y=[driver_name],
-                x=[stint_length],
-                base=[current_lap - 1],
-                orientation="h",
-                marker_color=colors.get(compound, "#999999"),
-                name=compound,
-                showlegend=show_legend,
-                text=compound,
-                textposition="inside",
-                hovertemplate=f"{driver_name}<br>{compound}: {current_lap}–{end_lap}<extra></extra>",
-            ))
+            fig.add_trace(go.Bar(y=[driver_name], x=[stint_length], base=[current_lap - 1], orientation="h", marker_color=colors.get(compound, "#999999"), name=compound, showlegend=show_legend, text=compound, textposition="inside", hovertemplate=f"{driver_name}<br>{compound}: {current_lap}–{end_lap}<extra></extra>"))
             current_lap = end_lap + 1
-
-    fig.update_layout(
-        template=get_chart_template(),
-        title=title,
-        barmode="stack",
-        xaxis_title=tr("lap"),
-        yaxis_title="",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        height=260 + 55 * max(1, len(stints_by_driver)),
-        margin=dict(l=20, r=20, t=60, b=20),
-    )
+    fig.update_layout(template=get_chart_template(), title=title, barmode="stack", xaxis_title=tr("lap"), yaxis_title="", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=260 + 55 * max(1, len(stints_by_driver)), margin=dict(l=20, r=20, t=60, b=20))
     fig.update_xaxes(range=[1, total_laps + 1])
     st.plotly_chart(fig, use_container_width=True)
 
@@ -1234,91 +1064,69 @@ def render_strategy_timeline(stints_by_driver, total_laps, title):
 def render_comparison(track, drivers, tyre_specs_by_weather, weather_name, weather_change, sc_prob, traffic_penalty, dnf_prob, track_name):
     total_laps = track["laps"]
     compounds = list(TYRE_BASE.keys())
-
     stop_count = st.sidebar.radio(tr("pit_stops_count"), [1, 2], horizontal=True)
-
     st.sidebar.header(tr("driver1"))
     driver_1_name = st.sidebar.selectbox(tr("first_driver"), list(drivers.keys()), index=0, key="driver_1")
     start_1 = st.sidebar.slider(tr("start_pos_1"), 1, 20, 1, key="start_1")
     tyre_1a = st.sidebar.selectbox(tr("tyre_seg1_p1"), compounds, index=compounds.index("MEDIUM"), key="tyre_1a")
     tyre_1b = st.sidebar.selectbox(tr("tyre_seg2_p1"), compounds, index=compounds.index("HARD"), key="tyre_1b")
     pit_1a = st.sidebar.slider(tr("pit1_p1"), 5, total_laps - 10, total_laps // 2, key="pit_1a")
-
     if stop_count == 2:
         tyre_1c = st.sidebar.selectbox(tr("tyre_seg3_p1"), compounds, index=compounds.index("SOFT"), key="tyre_1c")
         pit_1b = st.sidebar.slider(tr("pit2_p1"), pit_1a + 5, total_laps - 5, min(total_laps - 5, pit_1a + 15), key="pit_1b")
         stints_1 = make_stints((tyre_1a, tyre_1b, tyre_1c), (pit_1a, pit_1b), total_laps)
     else:
         stints_1 = make_stints((tyre_1a, tyre_1b), (pit_1a,), total_laps)
-
     st.sidebar.header(tr("driver2"))
     driver_2_name = st.sidebar.selectbox(tr("second_driver"), list(drivers.keys()), index=1 if len(drivers) > 1 else 0, key="driver_2")
     start_2 = st.sidebar.slider(tr("start_pos_2"), 1, 20, 2, key="start_2")
     tyre_2a = st.sidebar.selectbox(tr("tyre_seg1_p2"), compounds, index=compounds.index("SOFT"), key="tyre_2a")
     tyre_2b = st.sidebar.selectbox(tr("tyre_seg2_p2"), compounds, index=compounds.index("MEDIUM"), key="tyre_2b")
     pit_2a = st.sidebar.slider(tr("pit1_p2"), 5, total_laps - 10, max(5, total_laps // 2 + 5), key="pit_2a")
-
     if stop_count == 2:
         tyre_2c = st.sidebar.selectbox(tr("tyre_seg3_p2"), compounds, index=compounds.index("HARD"), key="tyre_2c")
         pit_2b = st.sidebar.slider(tr("pit2_p2"), pit_2a + 5, total_laps - 5, min(total_laps - 5, pit_2a + 15), key="pit_2b")
         stints_2 = make_stints((tyre_2a, tyre_2b, tyre_2c), (pit_2a, pit_2b), total_laps)
     else:
         stints_2 = make_stints((tyre_2a, tyre_2b), (pit_2a,), total_laps)
-
     result_1 = evaluate_strategy(track, drivers[driver_1_name], tyre_specs_by_weather, stints_1, weather_name, sc_prob, weather_change, start_1, traffic_penalty, dnf_prob)
     result_2 = evaluate_strategy(track, drivers[driver_2_name], tyre_specs_by_weather, stints_2, weather_name, sc_prob, weather_change, start_2, traffic_penalty, dnf_prob)
-
     delta = result_1["total_time"] - result_2["total_time"]
     winner = driver_1_name if delta < 0 else driver_2_name
-
     st.subheader(tr("comparison_result"))
-
     col1, col2, col3 = st.columns(3)
     col1.metric(driver_1_name, f"{result_1['total_time']:.2f} sec", f"{delta:+.2f} sec", delta_color="inverse")
     col2.metric(driver_2_name, f"{result_2['total_time']:.2f} sec", f"{-delta:+.2f} sec", delta_color="inverse")
     col3.metric(tr("faster_sim"), winner.split(" (")[0], f"{abs(delta):.2f} sec")
-
     comparison_df = pd.DataFrame([
         {"Driver": driver_1_name, "Grid": start_1, "Strategy": " → ".join(c for c, _ in stints_1), "PitStops": ", ".join(map(str, (pit_1a, pit_1b))) if stop_count == 2 else str(pit_1a), "RaceTime": round(result_1["total_time"], 2), "MonteCarlo": round(result_1["mc_mean"], 2)},
         {"Driver": driver_2_name, "Grid": start_2, "Strategy": " → ".join(c for c, _ in stints_2), "PitStops": ", ".join(map(str, (pit_2a, pit_2b))) if stop_count == 2 else str(pit_2a), "RaceTime": round(result_2["total_time"], 2), "MonteCarlo": round(result_2["mc_mean"], 2)},
     ])
-
     display_df = comparison_df.rename(columns={"Driver": tr("driver"), "Grid": tr("start_position"), "Strategy": tr("strategy"), "PitStops": tr("pit_stops"), "RaceTime": tr("race_time_sec"), "MonteCarlo": tr("monte_carlo_sec")})
     st.dataframe(display_df, use_container_width=True, hide_index=True)
     st.download_button(tr("download_comparison"), comparison_df.to_csv(index=False).encode("utf-8-sig"), file_name="f1_comparison.csv", mime="text/csv")
-
     st.subheader(tr("lap_pace"))
     lap_numbers = list(range(1, total_laps + 1))
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=lap_numbers, y=result_1["laps"], mode="lines", name=driver_1_name, line=dict(width=3)))
     fig.add_trace(go.Scatter(x=lap_numbers, y=result_2["laps"], mode="lines", name=driver_2_name, line=dict(width=3)))
-
     for pit in [p for p in (pit_1a, pit_1b if stop_count == 2 else None) if p]:
         fig.add_vline(x=pit, line_dash="dash", line_color="#ff4b45")
     for pit in [p for p in (pit_2a, pit_2b if stop_count == 2 else None) if p]:
         fig.add_vline(x=pit, line_dash="dot", line_color="#4da3ff")
-
     fig.update_layout(template=get_chart_template(), title=tr("lap_pace"), xaxis_title=tr("lap"), yaxis_title=tr("lap_time_sec"), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", hovermode="x unified", height=520)
     st.plotly_chart(fig, use_container_width=True)
-
     st.subheader(tr("track_map"))
     render_track_map(track_name, total_laps, result_1, result_2, driver_1_name, driver_2_name)
-
     st.subheader(tr("strategy_timeline"))
     render_strategy_timeline({driver_1_name: stints_1, driver_2_name: stints_2}, total_laps, tr("tyres_and_stops"))
-
     st.subheader(tr("gap_evolution"))
-    cumulative_1 = np.cumsum(result_1["laps"])
-    cumulative_2 = np.cumsum(result_2["laps"])
-    gap = cumulative_1 - cumulative_2
-
-    gap_fig = go.Figure()
-    gap_fig.add_trace(go.Scatter(x=lap_numbers, y=gap, mode="lines", name=tr("gap_sec"), line=dict(width=3, color="#ff4b45"), fill="tozeroy", fillcolor="rgba(255,75,69,0.16)"))
+    gap = np.cumsum(result_1["laps"]) - np.cumsum(result_2["laps"])
+    gap_fig = go.Figure(go.Scatter(x=lap_numbers, y=gap, mode="lines", name=tr("gap_sec"), line=dict(width=3, color="#ff4b45"), fill="tozeroy", fillcolor="rgba(255,75,69,0.16)"))
     gap_fig.add_hline(y=0, line_dash="dash", line_color="rgba(255,255,255,0.35)")
     gap_fig.update_layout(template=get_chart_template(), title=tr("cumulative_gap_title"), xaxis_title=tr("lap"), yaxis_title=tr("gap_sec"), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", hovermode="x unified", height=420)
     st.plotly_chart(gap_fig, use_container_width=True)
     st.caption(tr("gap_caption"))
-
     st.subheader(tr("race_time_spread"))
     mc_fig = go.Figure()
     mc_fig.add_trace(go.Histogram(x=result_1["mc_times"][np.isfinite(result_1["mc_times"])], name=driver_1_name, opacity=0.65, marker_color="#ff4b45", nbinsx=30))
@@ -1329,62 +1137,36 @@ def render_comparison(track, drivers, tyre_specs_by_weather, weather_name, weath
 
 def render_winner_predictor(track, drivers, tyre_specs_by_weather, weather_name, weather_change, sc_prob, traffic_penalty, dnf_prob, track_name, season):
     st.subheader(tr("winner_forecast"))
-
     include_reserves = st.checkbox(tr("include_reserves"), value=False)
-    qualifying_drivers = {driver_name: bonus for driver_name, bonus in drivers.items() if include_reserves or get_strategy_profile(driver_name)[2]}
+    qualifying_drivers = {name: bonus for name, bonus in drivers.items() if include_reserves or get_strategy_profile(name)[2]}
     if not qualifying_drivers:
         qualifying_drivers = drivers
-
     qualifying = predict_qualifying(track, qualifying_drivers, weather_name)
-
     st.subheader(tr("qualifying_forecast"))
     quali_df = pd.DataFrame(qualifying)
-    quali_display = quali_df.rename(columns={"Pos": tr("pos"), "Driver": tr("driver"), "Team": tr("team"), "QualiTime": tr("quali_time_sec"), "Gap": tr("gap_sec")})
-    st.dataframe(quali_display, use_container_width=True, hide_index=True)
+    st.dataframe(quali_df.rename(columns={"Pos": tr("pos"), "Driver": tr("driver"), "Team": tr("team"), "QualiTime": tr("quali_time_sec"), "Gap": tr("gap_sec")}), use_container_width=True, hide_index=True)
     st.download_button(tr("download_quali"), quali_df.to_csv(index=False).encode("utf-8-sig"), file_name="f1_qualifying.csv", mime="text/csv")
-
     quali_top = quali_df.head(10).iloc[::-1]
     quali_fig = go.Figure(go.Bar(x=quali_top["Gap"], y=quali_top["Driver"], orientation="h", marker=dict(color=quali_top["Gap"], colorscale=[[0.0, "#ff4b45"], [1.0, "#5a0a08"]]), text=[tr("pole") if gap == 0 else f"+{gap:.3f} sec" for gap in quali_top["Gap"]], textposition="outside"))
     quali_fig.update_layout(template=get_chart_template(), title=tr("quali_gap_title"), xaxis_title=tr("gap_sec"), yaxis_title="", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=460, showlegend=False)
     st.plotly_chart(quali_fig, use_container_width=True)
-
     grid_order = quali_df["Driver"].tolist()
-
     with st.spinner("..."):
         predictions = predict_winner(track, qualifying_drivers, tyre_specs_by_weather, weather_name, weather_change, sc_prob, traffic_penalty, grid_order=grid_order, dnf_prob=dnf_prob)
-
     winner = predictions[0]
-
     col1, col2, col3 = st.columns(3)
     col1.metric(tr("winner_forecast"), winner["driver"].split(" (")[0], f"P{winner['grid']}")
     col2.metric(tr("best_strategy"), " → ".join(winner["compounds"]), f"{tr('pit')}: {', '.join(map(str, winner['pit_laps']))}")
     col3.metric(tr("race_time"), f"{winner['total_time']:.2f} sec")
-
     top_n = min(10, len(predictions))
     leader_time = predictions[0]["total_time"]
     rows = []
-
     for position, item in enumerate(predictions[:top_n], start=1):
         points = POINTS_SYSTEM.get(position, 0)
-        rows.append({
-            "Pos": position,
-            "Driver": item["driver"],
-            "Team": item.get("team", "—"),
-            "Grid": item["grid"],
-            "Strategy": " → ".join(item["compounds"]),
-            "PitStops": ", ".join(map(str, item["pit_laps"])),
-            "Time": round(item["total_time"], 2),
-            "Gap": round(item["total_time"] - leader_time, 2),
-            "Points": points,
-            "ExpectedPoints": round(points * (1 - dnf_prob), 1),
-            "MonteCarlo": round(item["mc_mean"], 2) if item["mc_mean"] is not None else "—",
-        })
-
+        rows.append({"Pos": position, "Driver": item["driver"], "Team": item.get("team", "—"), "Grid": item["grid"], "Strategy": " → ".join(item["compounds"]), "PitStops": ", ".join(map(str, item["pit_laps"])), "Time": round(item["total_time"], 2), "Gap": round(item["total_time"] - leader_time, 2), "Points": points, "ExpectedPoints": round(points * (1 - dnf_prob), 1), "MonteCarlo": round(item["mc_mean"], 2) if item["mc_mean"] is not None else "—"})
     pred_df = pd.DataFrame(rows)
-    pred_display = pred_df.rename(columns={"Pos": tr("pos"), "Driver": tr("driver"), "Team": tr("team"), "Grid": tr("start_position"), "Strategy": tr("strategy"), "PitStops": tr("pit_stops"), "Time": tr("race_time_sec"), "Gap": tr("gap_sec"), "Points": tr("points"), "ExpectedPoints": tr("expected_points"), "MonteCarlo": tr("monte_carlo_sec")})
-    st.dataframe(pred_display, use_container_width=True, hide_index=True)
+    st.dataframe(pred_df.rename(columns={"Pos": tr("pos"), "Driver": tr("driver"), "Team": tr("team"), "Grid": tr("start_position"), "Strategy": tr("strategy"), "PitStops": tr("pit_stops"), "Time": tr("race_time_sec"), "Gap": tr("gap_sec"), "Points": tr("points"), "ExpectedPoints": tr("expected_points"), "MonteCarlo": tr("monte_carlo_sec")}), use_container_width=True, hide_index=True)
     st.download_button(tr("download_prediction"), pred_df.to_csv(index=False).encode("utf-8-sig"), file_name="f1_prediction.csv", mime="text/csv")
-
     names = [item["driver"].split(" (")[0] for item in predictions[:top_n]]
     gaps = [item["total_time"] - leader_time for item in predictions[:top_n]]
     fig = go.Figure(go.Bar(x=gaps[::-1], y=names[::-1], orientation="h", marker=dict(color=gaps[::-1], colorscale=[[0.0, "#ff4b45"], [1.0, "#5a0a08"]]), text=[f"+{gap:.2f} sec" for gap in gaps[::-1]], textposition="outside"))
@@ -1394,22 +1176,17 @@ def render_winner_predictor(track, drivers, tyre_specs_by_weather, weather_name,
     st.subheader(tr("championship"))
     championship_key = f"championship_{season}"
     constructors_key = f"constructors_{season}"
-
     if championship_key not in st.session_state:
         st.session_state[championship_key] = {}
     if constructors_key not in st.session_state:
         st.session_state[constructors_key] = {}
-
     championship = st.session_state[championship_key]
     constructors = st.session_state[constructors_key]
-
     col_add, col_reset = st.columns(2)
-
     with col_add:
         add_result = st.button(tr("add_result"), key=f"add_points_{season}")
     with col_reset:
         reset_championship = st.button(tr("reset_champ"), key=f"reset_champ_{season}")
-
     if add_result:
         for _, row in pred_df.iterrows():
             driver_name = row["Driver"]
@@ -1418,11 +1195,9 @@ def render_winner_predictor(track, drivers, tyre_specs_by_weather, weather_name,
             championship[driver_name] = championship.get(driver_name, 0) + points
             if team_name and team_name != "—":
                 constructors[team_name] = constructors.get(team_name, 0) + points
-
         st.session_state[championship_key] = championship
         st.session_state[constructors_key] = constructors
         st.success(tr("result_added"))
-
     if reset_championship:
         st.session_state[championship_key] = {}
         st.session_state[constructors_key] = {}
@@ -1432,14 +1207,10 @@ def render_winner_predictor(track, drivers, tyre_specs_by_weather, weather_name,
 
     championship_df = None
     constructors_df = None
-
     if championship:
-        championship_rows = [{"Driver": driver_name, "Points": points} for driver_name, points in championship.items()]
-        championship_df = pd.DataFrame(championship_rows).sort_values("Points", ascending=False).reset_index(drop=True)
+        championship_df = pd.DataFrame([{"Driver": k, "Points": v} for k, v in championship.items()]).sort_values("Points", ascending=False).reset_index(drop=True)
         championship_df.insert(0, "Pos", range(1, len(championship_df) + 1))
-        champ_display = championship_df.rename(columns={"Pos": tr("pos"), "Driver": tr("driver"), "Points": tr("points")})
-        st.dataframe(champ_display, use_container_width=True, hide_index=True)
-
+        st.dataframe(championship_df.rename(columns={"Pos": tr("pos"), "Driver": tr("driver"), "Points": tr("points")}), use_container_width=True, hide_index=True)
         champ_fig = go.Figure(go.Bar(x=championship_df["Points"], y=championship_df["Driver"], orientation="h", marker_color="#ff4b45", text=championship_df["Points"], textposition="outside"))
         champ_fig.update_layout(template=get_chart_template(), title=f"{tr('champ_title')} {season}", xaxis_title=tr("points_x"), yaxis_title="", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=420, showlegend=False)
         st.plotly_chart(champ_fig, use_container_width=True)
@@ -1447,14 +1218,10 @@ def render_winner_predictor(track, drivers, tyre_specs_by_weather, weather_name,
         st.info(tr("champ_empty"))
 
     st.subheader(tr("constructors_championship"))
-
     if constructors:
-        constructors_rows = [{"Team": team_name, "Points": points} for team_name, points in constructors.items()]
-        constructors_df = pd.DataFrame(constructors_rows).sort_values("Points", ascending=False).reset_index(drop=True)
+        constructors_df = pd.DataFrame([{"Team": k, "Points": v} for k, v in constructors.items()]).sort_values("Points", ascending=False).reset_index(drop=True)
         constructors_df.insert(0, "Pos", range(1, len(constructors_df) + 1))
-        constructors_display = constructors_df.rename(columns={"Pos": tr("pos"), "Team": tr("team"), "Points": tr("points")})
-        st.dataframe(constructors_display, use_container_width=True, hide_index=True)
-
+        st.dataframe(constructors_df.rename(columns={"Pos": tr("pos"), "Team": tr("team"), "Points": tr("points")}), use_container_width=True, hide_index=True)
         constructors_fig = go.Figure(go.Bar(x=constructors_df["Points"], y=constructors_df["Team"], orientation="h", marker_color="#4da3ff", text=constructors_df["Points"], textposition="outside"))
         constructors_fig.update_layout(template=get_chart_template(), title=f"{tr('constructors_championship')} — {season}", xaxis_title=tr("points_x"), yaxis_title="", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=420, showlegend=False)
         st.plotly_chart(constructors_fig, use_container_width=True)
@@ -1463,19 +1230,15 @@ def render_winner_predictor(track, drivers, tyre_specs_by_weather, weather_name,
 
     st.subheader(tr("import_export"))
     col_export_1, col_export_2 = st.columns(2)
-
     with col_export_1:
         if championship:
             st.download_button(tr("export_drivers"), championship_df.to_csv(index=False).encode("utf-8-sig"), file_name=f"f1_drivers_{season}.csv", mime="text/csv")
-
     with col_export_2:
         if constructors:
             st.download_button(tr("export_constructors"), constructors_df.to_csv(index=False).encode("utf-8-sig"), file_name=f"f1_constructors_{season}.csv", mime="text/csv")
 
     st.subheader(tr("import_championship"))
-
     uploaded_drivers = st.file_uploader(tr("import_drivers"), type=["csv"], key=f"import_drivers_{season}")
-
     if uploaded_drivers is not None:
         try:
             imported_drivers_df = pd.read_csv(uploaded_drivers)
@@ -1488,9 +1251,7 @@ def render_winner_predictor(track, drivers, tyre_specs_by_weather, weather_name,
                 st.error(tr("import_columns_error"))
         except Exception:
             st.error(tr("import_error"))
-
     uploaded_constructors = st.file_uploader(tr("import_constructors"), type=["csv"], key=f"import_constructors_{season}")
-
     if uploaded_constructors is not None:
         try:
             imported_constructors_df = pd.read_csv(uploaded_constructors)
@@ -1503,7 +1264,6 @@ def render_winner_predictor(track, drivers, tyre_specs_by_weather, weather_name,
                 st.error(tr("import_columns_error"))
         except Exception:
             st.error(tr("import_error"))
-
     st.caption(tr("caption_model"))
 
 
@@ -1512,26 +1272,20 @@ def simulate_full_season(tracks, drivers, weather_name, sc_prob, traffic_penalty
     team_points = {}
     race_winners = []
     sprint_winners = []
-
     track_names = list(tracks.keys())
     sprint_tracks = set()
-
     if sprint_count > 0 and track_names:
         step = max(1, len(track_names) // sprint_count)
         sprint_tracks = set(track_names[::step][:sprint_count])
-
     total_races = len(tracks)
     progress = st.progress(0)
     status = st.empty()
-
     for index, (track_name, track) in enumerate(tracks.items(), start=1):
         status.info(f"{index}/{total_races}: {track_name}")
         tyre_specs = get_all_tyre_specs(track)
         qualifying = predict_qualifying(track, drivers, weather_name)
         grid_order = [row["Driver"] for row in qualifying]
-
         predictions = predict_winner(track, drivers, tyre_specs, weather_name, None, sc_prob, traffic_penalty, grid_order=grid_order, mc_top_n=0, dnf_prob=dnf_prob)
-
         for position, item in enumerate(predictions[:10], start=1):
             team_name = item.get("team", "—")
             reliability = TEAM_RELIABILITY.get(team_name, 1.0)
@@ -1540,23 +1294,18 @@ def simulate_full_season(tracks, drivers, weather_name, sc_prob, traffic_penalty
             driver_points[item["driver"]] += points
             if team_name and team_name != "—":
                 team_points[team_name] = team_points.get(team_name, 0.0) + points
-
         race_winners.append({"Race": track_name, "Winner": predictions[0]["driver"]})
-
         if track_name in sprint_tracks:
             sprint_laps = max(10, track["laps"] // 3)
             sprint_track = track.copy()
             sprint_track["laps"] = sprint_laps
             sprint_stints = [("SOFT", sprint_laps)]
             sprint_results = []
-
             for driver_name, driver_bonus in drivers.items():
                 grid_position = grid_order.index(driver_name) + 1 if driver_name in grid_order else len(grid_order)
                 sprint_laps_times = simulate_stints(sprint_track, driver_bonus, tyre_specs, sprint_stints, weather_name, None, start_position=grid_position, traffic_penalty=traffic_penalty)
                 sprint_results.append({"Driver": driver_name, "Time": sum(sprint_laps_times)})
-
             sprint_results.sort(key=lambda item: item["Time"])
-
             for position, item in enumerate(sprint_results[:8], start=1):
                 driver_name = item["Driver"]
                 _, _, team_name = get_strategy_profile(driver_name)
@@ -1566,11 +1315,8 @@ def simulate_full_season(tracks, drivers, weather_name, sc_prob, traffic_penalty
                 driver_points[driver_name] = driver_points.get(driver_name, 0.0) + points
                 if team_name:
                     team_points[team_name] = team_points.get(team_name, 0.0) + points
-
             sprint_winners.append({"Race": track_name, "Winner": sprint_results[0]["Driver"]})
-
         progress.progress(index / total_races)
-
     progress.empty()
     status.empty()
     return driver_points, team_points, race_winners, sprint_winners
@@ -1579,70 +1325,40 @@ def simulate_full_season(tracks, drivers, weather_name, sc_prob, traffic_penalty
 def render_season_forecast(tracks, drivers, weather_name, sc_prob, traffic_penalty, dnf_prob, season):
     st.subheader(tr("season_forecast"))
     st.write(tr("season_forecast_desc"))
-
     forecast_key = f"season_forecast_{season}"
     sprint_count = st.slider(tr("sprint_count"), 0, 6, 3, key=f"sprint_count_{season}")
-
     if st.button(tr("simulate_season"), key=f"simulate_season_{season}"):
         with st.spinner("..."):
             driver_points, team_points, race_winners, sprint_winners = simulate_full_season(tracks, drivers, weather_name, sc_prob, traffic_penalty, dnf_prob, sprint_count)
-
-        st.session_state[forecast_key] = {
-            "driver_points": driver_points,
-            "team_points": team_points,
-            "race_winners": race_winners,
-            "sprint_winners": sprint_winners,
-        }
+        st.session_state[forecast_key] = {"driver_points": driver_points, "team_points": team_points, "race_winners": race_winners, "sprint_winners": sprint_winners}
         st.success(tr("season_done"))
-
     forecast = st.session_state.get(forecast_key)
     if not forecast:
         return
-
     driver_points = forecast["driver_points"]
     team_points = forecast["team_points"]
     race_winners = forecast["race_winners"]
     sprint_winners = forecast.get("sprint_winners", [])
-
     st.subheader(tr("season_drivers"))
-
-    drivers_df = pd.DataFrame([
-        {
-            "Driver": driver_name,
-            "Points": round(points, 1),
-            "ExpectedDNF": round(len(tracks) * min(0.8, dnf_prob * TEAM_RELIABILITY.get(get_strategy_profile(driver_name)[2], 1.0)), 1),
-        }
-        for driver_name, points in driver_points.items()
-    ])
-
+    drivers_df = pd.DataFrame([{"Driver": k, "Points": round(v, 1), "ExpectedDNF": round(len(tracks) * min(0.8, dnf_prob * TEAM_RELIABILITY.get(get_strategy_profile(k)[2], 1.0)), 1)} for k, v in driver_points.items()])
     drivers_df = drivers_df.sort_values("Points", ascending=False).reset_index(drop=True)
     drivers_df.insert(0, "Pos", range(1, len(drivers_df) + 1))
-    drivers_display = drivers_df.rename(columns={"Pos": tr("pos"), "Driver": tr("driver"), "Points": tr("points"), "ExpectedDNF": tr("expected_dnf")})
-    st.dataframe(drivers_display, use_container_width=True, hide_index=True)
-
+    st.dataframe(drivers_df.rename(columns={"Pos": tr("pos"), "Driver": tr("driver"), "Points": tr("points"), "ExpectedDNF": tr("expected_dnf")}), use_container_width=True, hide_index=True)
     drivers_fig = go.Figure(go.Bar(x=drivers_df["Points"].head(15), y=drivers_df["Driver"].head(15), orientation="h", marker_color="#ff4b45", text=drivers_df["Points"].head(15), textposition="outside"))
     drivers_fig.update_layout(template=get_chart_template(), title=f"{tr('season_drivers')} — {season}", xaxis_title=tr("points_x"), yaxis_title="", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=520, showlegend=False)
     st.plotly_chart(drivers_fig, use_container_width=True)
-
     st.subheader(tr("season_constructors"))
-    teams_df = pd.DataFrame([{"Team": team_name, "Points": round(points, 1)} for team_name, points in team_points.items()])
-    teams_df = teams_df.sort_values("Points", ascending=False).reset_index(drop=True)
+    teams_df = pd.DataFrame([{"Team": k, "Points": round(v, 1)} for k, v in team_points.items()]).sort_values("Points", ascending=False).reset_index(drop=True)
     teams_df.insert(0, "Pos", range(1, len(teams_df) + 1))
-    teams_display = teams_df.rename(columns={"Pos": tr("pos"), "Team": tr("team"), "Points": tr("points")})
-    st.dataframe(teams_display, use_container_width=True, hide_index=True)
-
+    st.dataframe(teams_df.rename(columns={"Pos": tr("pos"), "Team": tr("team"), "Points": tr("points")}), use_container_width=True, hide_index=True)
     teams_fig = go.Figure(go.Bar(x=teams_df["Points"], y=teams_df["Team"], orientation="h", marker_color="#4da3ff", text=teams_df["Points"], textposition="outside"))
     teams_fig.update_layout(template=get_chart_template(), title=f"{tr('season_constructors')} — {season}", xaxis_title=tr("points_x"), yaxis_title="", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=420, showlegend=False)
     st.plotly_chart(teams_fig, use_container_width=True)
-
     st.subheader(tr("season_winners"))
-    winners_df = pd.DataFrame(race_winners).rename(columns={"Race": tr("race"), "Winner": tr("winner")})
-    st.dataframe(winners_df, use_container_width=True, hide_index=True)
-
+    st.dataframe(pd.DataFrame(race_winners).rename(columns={"Race": tr("race"), "Winner": tr("winner")}), use_container_width=True, hide_index=True)
     if sprint_winners:
         st.subheader(tr("season_sprints"))
-        sprint_df = pd.DataFrame(sprint_winners).rename(columns={"Race": tr("race"), "Winner": tr("winner")})
-        st.dataframe(sprint_df, use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(sprint_winners).rename(columns={"Race": tr("race"), "Winner": tr("winner")}), use_container_width=True, hide_index=True)
 
 
 def render_auto_strategy(track, drivers, tyre_specs_by_weather, weather_name, weather_change, sc_prob, traffic_penalty, dnf_prob, track_name):
@@ -1650,26 +1366,19 @@ def render_auto_strategy(track, drivers, tyre_specs_by_weather, weather_name, we
     driver_name = st.selectbox(tr("driver"), list(drivers.keys()), key="auto_driver")
     start_position = st.slider(tr("start_position"), 1, 20, 1, key="auto_start")
     max_stops = st.radio(tr("max_stops"), [1, 2], horizontal=True, key="auto_stops")
-
     driver_profile, team_profile, team_name = get_strategy_profile(driver_name)
-
     with st.spinner("..."):
         best = find_best_strategy(track, drivers[driver_name], tyre_specs_by_weather, weather_name, weather_change, start_position, traffic_penalty, driver_profile["tyre_mgmt"], team_profile["pit_skill"], team_profile["pit_bias"], allowed_stops=(1, 2) if max_stops == 2 else (1,))
-
     col1, col2, col3 = st.columns(3)
     col1.metric(tr("driver"), driver_name.split(" (")[0], team_name or "—")
     col2.metric(tr("best_strategy"), " → ".join(best["compounds"]), f"{tr('pit')}: {', '.join(map(str, best['pit_laps']))}")
     col3.metric(tr("race_time"), f"{best['total_time']:.2f} sec")
-
     pace_fig = go.Figure(go.Scatter(x=list(range(1, track["laps"] + 1)), y=best["laps"], mode="lines", line=dict(width=3, color="#ff4b45")))
     pace_fig.update_layout(template=get_chart_template(), title=tr("pace_best_strategy"), xaxis_title=tr("lap"), yaxis_title=tr("lap_time_sec"), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=460)
     st.plotly_chart(pace_fig, use_container_width=True)
-
     render_strategy_timeline({driver_name: best["stints"]}, track["laps"], tr("strategy_segments"))
-
     mc_times = run_monte_carlo(track, drivers[driver_name], tyre_specs_by_weather, best["stints"], weather_name, sc_prob, weather_change, tyre_mgmt=driver_profile["tyre_mgmt"], pit_loss_mod=team_profile["pit_skill"], start_position=start_position, traffic_penalty=traffic_penalty, dnf_prob=dnf_prob)
     finite_times = mc_times[np.isfinite(mc_times)]
-
     col1, col2 = st.columns(2)
     col1.metric(tr("mc_mean"), f"{np.mean(finite_times):.2f} sec")
     col2.metric(tr("spread"), f"{np.std(finite_times):.2f} sec")
@@ -1679,25 +1388,19 @@ def render_what_if(track, drivers, tyre_specs_by_weather, weather_name, weather_
     st.subheader(tr("whatif_mode"))
     driver_name = st.selectbox(tr("driver"), list(drivers.keys()), key="whatif_driver")
     compounds = list(TYRE_BASE.keys())
-
     tyre_a = st.selectbox(tr("tyre_seg1"), compounds, index=compounds.index("MEDIUM"), key="whatif_tyre_a")
     tyre_b = st.selectbox(tr("tyre_seg2"), compounds, index=compounds.index("HARD"), key="whatif_tyre_b")
     baseline_pit = st.slider(tr("baseline_pit"), 5, track["laps"] - 5, track["laps"] // 2, key="whatif_baseline_pit")
     alternative_pit = st.slider(tr("alt_pit"), 5, track["laps"] - 5, min(track["laps"] - 5, track["laps"] // 2 + 5), key="whatif_alt_pit")
-
     baseline_stints = make_stints((tyre_a, tyre_b), (baseline_pit,), track["laps"])
     alternative_stints = make_stints((tyre_a, tyre_b), (alternative_pit,), track["laps"])
-
     baseline = evaluate_strategy(track, drivers[driver_name], tyre_specs_by_weather, baseline_stints, weather_name, sc_prob, weather_change, 1, traffic_penalty)
     alternative = evaluate_strategy(track, drivers[driver_name], tyre_specs_by_weather, alternative_stints, weather_name, sc_prob, weather_change, 1, traffic_penalty)
-
     delta = alternative["total_time"] - baseline["total_time"]
-
     col1, col2, col3 = st.columns(3)
     col1.metric(tr("baseline"), f"{baseline['total_time']:.2f} sec")
     col2.metric(tr("alternative"), f"{alternative['total_time']:.2f} sec")
     col3.metric(tr("difference"), f"{delta:+.2f} sec", delta_color="inverse")
-
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=list(range(1, track["laps"] + 1)), y=baseline["laps"], mode="lines", name=f"{tr('pit')} {baseline_pit}", line=dict(width=3, color="#ff4b45")))
     fig.add_trace(go.Scatter(x=list(range(1, track["laps"] + 1)), y=alternative["laps"], mode="lines", name=f"{tr('pit')} {alternative_pit}", line=dict(width=3, color="#4da3ff")))
@@ -1708,7 +1411,6 @@ def render_what_if(track, drivers, tyre_specs_by_weather, weather_name, weather_
 def main():
     if "theme" not in st.session_state:
         st.session_state["theme"] = "dark"
-
     if "lang" not in st.session_state:
         st.session_state["lang"] = "ru"
 
@@ -1717,27 +1419,23 @@ def main():
     current_lang_label = next((label for label, code in LANG_OPTIONS.items() if code == st.session_state["lang"]), "Русский")
 
     top_left, top_right = st.columns([7, 3])
-
     with top_right:
         logo_col, lang_col, theme_col = st.columns([1, 2, 1])
-
         with logo_col:
             render_logo()
-
         with lang_col:
             language_label = st.selectbox(tr("language"), list(LANG_OPTIONS.keys()), index=list(LANG_OPTIONS.keys()).index(current_lang_label), key="lang_selector", label_visibility="collapsed")
-
         with theme_col:
             theme_label = st.selectbox(tr("theme"), [tr("theme_dark"), tr("theme_light")], index=0 if st.session_state["theme"] == "dark" else 1, key="theme_selector", label_visibility="collapsed")
 
     st.session_state["lang"] = LANG_OPTIONS[language_label]
     st.session_state["theme"] = "dark" if theme_label == tr("theme_dark") else "light"
 
+    st.markdown("<div style='height: 14px;'></div>", unsafe_allow_html=True)
     render_hero()
 
     scenario = {}
     raw_scenario = st.query_params.get("scenario")
-
     if raw_scenario:
         try:
             scenario = json.loads(raw_scenario)
@@ -1752,7 +1450,6 @@ def main():
         st.stop()
 
     st.sidebar.header(tr("general_settings"))
-
     available_seasons = list(range(2026, 1999, -1))
     default_season = scenario.get("season", 2026)
     season_index = available_seasons.index(default_season) if default_season in available_seasons else 0
@@ -1763,23 +1460,19 @@ def main():
 
     season_circuit_ids = load_season_circuits(season)
     filtered_tracks_raw = tracks_raw
-
     if season_circuit_ids:
-        filtered_tracks_raw = {circuit_id: display_name for circuit_id, display_name in tracks_raw.items() if circuit_id in season_circuit_ids}
-
+        filtered_tracks_raw = {cid: name for cid, name in tracks_raw.items() if cid in season_circuit_ids}
     if not filtered_tracks_raw:
         filtered_tracks_raw = tracks_raw
-
     tracks = build_track_config(filtered_tracks_raw)
 
     default_track = scenario.get("track")
     track_index = list(tracks.keys()).index(default_track) if default_track in tracks else 0
-
     selected_track_name = st.sidebar.selectbox(tr("track_of_season"), list(tracks.keys()), index=track_index)
+
     default_weather = scenario.get("weather", "Сухо")
     weather_index = list(WEATHER.keys()).index(default_weather) if default_weather in WEATHER else 0
     weather_name = st.sidebar.selectbox(tr("weather"), list(WEATHER.keys()), index=weather_index)
-
     track = tracks[selected_track_name]
     total_laps = track["laps"]
 
@@ -1789,7 +1482,6 @@ def main():
 
     weather_change = None
     change_weather = st.sidebar.checkbox(tr("weather_change"))
-
     if change_weather:
         change_lap = st.sidebar.slider(tr("change_lap"), 5, total_laps - 5, total_laps // 2)
         weather_after = st.sidebar.selectbox(tr("weather_after"), [w for w in WEATHER if w != weather_name])
@@ -1803,22 +1495,17 @@ def main():
     mode_key = mode_keys[mode_labels.index(selected_mode_label)]
 
     if st.sidebar.button(tr("save_scenario")):
-        scenario_data = {"season": season, "track": selected_track_name, "weather": weather_name, "mode": mode_key}
-        st.query_params["scenario"] = json.dumps(scenario_data)
+        st.query_params["scenario"] = json.dumps({"season": season, "track": selected_track_name, "weather": weather_name, "mode": mode_key})
         st.sidebar.success(tr("scenario_saved"))
 
     drivers = build_driver_config(drivers_raw)
     drivers.update(CURRENT_GRID_2026)
     drivers_by_season[2026] = CURRENT_GRID_2026
-
     selected_grid = load_season_drivers(season)
-
     if not selected_grid:
         selected_grid = dict(sorted(drivers_by_season.get(season, {}).items()))
-
     if not selected_grid and season == 2026:
         selected_grid = CURRENT_GRID_2026
-
     if not selected_grid:
         st.info(tr("no_season_drivers").format(season=season))
         selected_grid = drivers
