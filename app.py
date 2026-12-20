@@ -601,55 +601,73 @@ def render_hero():
 def load_all_f1_data():
     tracks = {}
     drivers = {}
-    drivers_by_season = {}
 
-    for year in range(2000, 2027):
-        try:
-            circuits_url = f"{API_BASE}/{year}/circuits.json?limit=100"
-            response = requests.get(circuits_url, timeout=15)
-            response.raise_for_status()
-            payload = response.json()
+    try:
+        circuits_url = f"{API_BASE}/circuits.json?limit=1000"
+        response = requests.get(circuits_url, timeout=20)
+        response.raise_for_status()
+        payload = response.json()
 
-            for circuit in payload["MRData"]["CircuitTable"]["Circuits"]:
-                circuit_id = circuit["circuitId"]
-                location = circuit["Location"]
+        for circuit in payload["MRData"]["CircuitTable"]["Circuits"]:
+            circuit_id = circuit["circuitId"]
+            location = circuit["Location"]
 
-                display_name = (
-                    f"{circuit['circuitName']} "
-                    f"({location['locality']}, {location['country']})"
-                )
-                tracks[circuit_id] = display_name
+            display_name = (
+                f"{circuit['circuitName']} "
+                f"({location['locality']}, {location['country']})"
+            )
+            tracks[circuit_id] = display_name
 
-        except Exception:
-            pass
+    except Exception:
+        pass
+
+    try:
+        drivers_url = f"{API_BASE}/drivers.json?limit=1000"
+        response = requests.get(drivers_url, timeout=20)
+        response.raise_for_status()
+        payload = response.json()
+
+        for driver in payload["MRData"]["DriverTable"]["Drivers"]:
+            driver_id = driver["driverId"]
+            code = driver.get("code", driver["familyName"][:3].upper())
+
+            display_name = (
+                f"{driver['givenName']} {driver['familyName']} ({code})"
+            )
+            drivers[driver_id] = display_name
+
+    except Exception:
+        pass
+
+    return tracks, drivers, {}
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_season_drivers(year):
+    try:
+        drivers_url = f"{API_BASE}/{year}/drivers.json?limit=100"
+        response = requests.get(drivers_url, timeout=20)
+        response.raise_for_status()
+        payload = response.json()
 
         season_drivers = {}
 
-        try:
-            drivers_url = f"{API_BASE}/{year}/drivers.json?limit=100"
-            response = requests.get(drivers_url, timeout=15)
-            response.raise_for_status()
-            payload = response.json()
+        for driver in payload["MRData"]["DriverTable"]["Drivers"]:
+            driver_id = driver["driverId"]
+            code = driver.get("code", driver["familyName"][:3].upper())
 
-            for driver in payload["MRData"]["DriverTable"]["Drivers"]:
-                driver_id = driver["driverId"]
-                code = driver.get("code", driver["familyName"][:3].upper())
+            display_name = (
+                f"{driver['givenName']} {driver['familyName']} ({code})"
+            )
+            season_drivers[display_name] = DRIVER_BONUS_OVERRIDES.get(
+                driver_id,
+                0.0,
+            )
 
-                display_name = (
-                    f"{driver['givenName']} {driver['familyName']} ({code})"
-                )
-                drivers[driver_id] = display_name
-                season_drivers[display_name] = DRIVER_BONUS_OVERRIDES.get(
-                    driver_id,
-                    0.0,
-                )
+        return dict(sorted(season_drivers.items()))
 
-        except Exception:
-            pass
-
-        drivers_by_season[year] = season_drivers
-
-    return tracks, drivers, drivers_by_season
+    except Exception:
+        return {}
 
 
 def build_track_config(tracks_raw):
@@ -1270,7 +1288,7 @@ def main():
     inject_css()
     render_hero()
 
-    with st.spinner("Загружаю трассы и пилотов 2000–2026..."):
+    with st.spinner("Загружаю трассы и пилотов..."):
         tracks_raw, drivers_raw, drivers_by_season = load_all_f1_data()
 
     if not tracks_raw or not drivers_raw:
@@ -1310,16 +1328,22 @@ def main():
         key="selected_season",
     )
 
-    selected_grid = dict(
-        sorted(drivers_by_season.get(season, {}).items())
-    )
+    selected_grid = load_season_drivers(season)
 
     if not selected_grid:
-        st.warning(
-            f"Для сезона {season} нет списка пилотов. "
-            "Выберите другой год."
+        selected_grid = dict(
+            sorted(drivers_by_season.get(season, {}).items())
         )
-        st.stop()
+
+    if not selected_grid and season == 2026:
+        selected_grid = CURRENT_GRID_2026
+
+    if not selected_grid:
+        st.info(
+            f"Для сезона {season} API не вернул состав. "
+            "Показываю всех загруженных пилотов."
+        )
+        selected_grid = drivers
 
     track = tracks[selected_track_name]
     tyre_specs = get_tyre_specs(track, weather_name)
