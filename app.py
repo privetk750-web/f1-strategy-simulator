@@ -499,6 +499,45 @@ def get_all_tyre_specs(track):
     return {weather: get_tyre_specs(track, weather) for weather in WEATHER}
 
 
+def predict_qualifying(track, drivers, weather_name):
+    weather = WEATHER[weather_name]
+    soft = get_tyre_specs(track, weather_name)["SOFT"]
+
+    rows = []
+
+    for driver_name, driver_bonus in drivers.items():
+        _, _, team_name = get_strategy_profile(driver_name)
+
+        quali_time = (
+            track["base"]
+            + weather["base_delta"]
+            + driver_bonus
+            + soft["offset"]
+            - 0.4
+        )
+
+        rows.append(
+            {
+                "Пилот": driver_name,
+                "Команда": team_name or "—",
+                "Квалификационное время, сек": round(quali_time, 3),
+            }
+        )
+
+    rows.sort(key=lambda item: item["Квалификационное время, сек"])
+
+    leader_time = rows[0]["Квалификационное время, сек"]
+
+    for position, row in enumerate(rows, start=1):
+        row["Поз."] = position
+        row["Отставание, сек"] = round(
+            row["Квалификационное время, сек"] - leader_time,
+            3,
+        )
+
+    return rows
+
+
 def make_stints(compounds, pit_laps, total_laps):
     points = [0] + list(pit_laps) + [total_laps]
     lengths = [
@@ -672,18 +711,29 @@ def find_best_strategy(
     for compounds in STRATEGY_TEMPLATES:
         if len(compounds) == 2:
             center = total_laps // 2 + pit_bias
-            pit_options = [(pit,) for pit in range(
-                max(8, center - 12),
-                min(total_laps - 7, center + 13),
-                4,
-            )]
+            pit_options = [
+                (pit,)
+                for pit in range(
+                    max(8, center - 12),
+                    min(total_laps - 7, center + 13),
+                    4,
+                )
+            ]
         else:
             center1 = total_laps // 3 + pit_bias
             center2 = 2 * total_laps // 3 + pit_bias
             pit_options = []
 
-            for pit1 in range(max(8, center1 - 8), min(total_laps - 20, center1 + 9), 6):
-                for pit2 in range(max(pit1 + 8, center2 - 8), min(total_laps - 7, center2 + 9), 6):
+            for pit1 in range(
+                max(8, center1 - 8),
+                min(total_laps - 20, center1 + 9),
+                6,
+            ):
+                for pit2 in range(
+                    max(pit1 + 8, center2 - 8),
+                    min(total_laps - 7, center2 + 9),
+                    6,
+                ):
                     pit_options.append((pit1, pit2))
 
         for pit_laps in pit_options:
@@ -723,12 +773,24 @@ def predict_winner(
     weather_change,
     sc_prob,
     traffic_penalty,
+    grid_order=None,
     mc_top_n=5,
 ):
-    sorted_drivers = sorted(drivers.items(), key=lambda item: item[1])
+    if grid_order:
+        sorted_drivers = [
+            (name, drivers[name])
+            for name in grid_order
+            if name in drivers
+        ]
+    else:
+        sorted_drivers = sorted(drivers.items(), key=lambda item: item[1])
+
     predictions = []
 
-    for grid_position, (driver_name, driver_bonus) in enumerate(sorted_drivers, start=1):
+    for grid_position, (driver_name, driver_bonus) in enumerate(
+        sorted_drivers,
+        start=1,
+    ):
         driver_profile, team_profile, team_name = get_strategy_profile(driver_name)
 
         best = find_best_strategy(
@@ -802,10 +864,31 @@ def render_comparison(
     )
 
     st.sidebar.header("🏎️ Пилот 1")
-    driver_1_name = st.sidebar.selectbox("Первый пилот:", list(drivers.keys()), index=0, key="driver_1")
-    start_1 = st.sidebar.slider("Стартовая позиция П1:", 1, 20, 1, key="start_1")
-    tyre_1a = st.sidebar.selectbox("Шины, отрезок 1 (П1):", compounds, index=compounds.index("MEDIUM"), key="tyre_1a")
-    tyre_1b = st.sidebar.selectbox("Шины, отрезок 2 (П1):", compounds, index=compounds.index("HARD"), key="tyre_1b")
+    driver_1_name = st.sidebar.selectbox(
+        "Первый пилот:",
+        list(drivers.keys()),
+        index=0,
+        key="driver_1",
+    )
+    start_1 = st.sidebar.slider(
+        "Стартовая позиция П1:",
+        1,
+        20,
+        1,
+        key="start_1",
+    )
+    tyre_1a = st.sidebar.selectbox(
+        "Шины, отрезок 1 (П1):",
+        compounds,
+        index=compounds.index("MEDIUM"),
+        key="tyre_1a",
+    )
+    tyre_1b = st.sidebar.selectbox(
+        "Шины, отрезок 2 (П1):",
+        compounds,
+        index=compounds.index("HARD"),
+        key="tyre_1b",
+    )
 
     pit_1a = st.sidebar.slider(
         "Пит-стоп 1 (П1):",
@@ -816,7 +899,12 @@ def render_comparison(
     )
 
     if stop_count == 2:
-        tyre_1c = st.sidebar.selectbox("Шины, отрезок 3 (П1):", compounds, index=compounds.index("SOFT"), key="tyre_1c")
+        tyre_1c = st.sidebar.selectbox(
+            "Шины, отрезок 3 (П1):",
+            compounds,
+            index=compounds.index("SOFT"),
+            key="tyre_1c",
+        )
         pit_1b = st.sidebar.slider(
             "Пит-стоп 2 (П1):",
             pit_1a + 5,
@@ -824,15 +912,44 @@ def render_comparison(
             min(total_laps - 5, pit_1a + 15),
             key="pit_1b",
         )
-        stints_1 = make_stints((tyre_1a, tyre_1b, tyre_1c), (pit_1a, pit_1b), total_laps)
+        stints_1 = make_stints(
+            (tyre_1a, tyre_1b, tyre_1c),
+            (pit_1a, pit_1b),
+            total_laps,
+        )
     else:
-        stints_1 = make_stints((tyre_1a, tyre_1b), (pit_1a,), total_laps)
+        stints_1 = make_stints(
+            (tyre_1a, tyre_1b),
+            (pit_1a,),
+            total_laps,
+        )
 
     st.sidebar.header("🏎️ Пилот 2")
-    driver_2_name = st.sidebar.selectbox("Второй пилот:", list(drivers.keys()), index=1 if len(drivers) > 1 else 0, key="driver_2")
-    start_2 = st.sidebar.slider("Стартовая позиция П2:", 1, 20, 2, key="start_2")
-    tyre_2a = st.sidebar.selectbox("Шины, отрезок 1 (П2):", compounds, index=compounds.index("SOFT"), key="tyre_2a")
-    tyre_2b = st.sidebar.selectbox("Шины, отрезок 2 (П2):", compounds, index=compounds.index("MEDIUM"), key="tyre_2b")
+    driver_2_name = st.sidebar.selectbox(
+        "Второй пилот:",
+        list(drivers.keys()),
+        index=1 if len(drivers) > 1 else 0,
+        key="driver_2",
+    )
+    start_2 = st.sidebar.slider(
+        "Стартовая позиция П2:",
+        1,
+        20,
+        2,
+        key="start_2",
+    )
+    tyre_2a = st.sidebar.selectbox(
+        "Шины, отрезок 1 (П2):",
+        compounds,
+        index=compounds.index("SOFT"),
+        key="tyre_2a",
+    )
+    tyre_2b = st.sidebar.selectbox(
+        "Шины, отрезок 2 (П2):",
+        compounds,
+        index=compounds.index("MEDIUM"),
+        key="tyre_2b",
+    )
 
     pit_2a = st.sidebar.slider(
         "Пит-стоп 1 (П2):",
@@ -843,7 +960,12 @@ def render_comparison(
     )
 
     if stop_count == 2:
-        tyre_2c = st.sidebar.selectbox("Шины, отрезок 3 (П2):", compounds, index=compounds.index("HARD"), key="tyre_2c")
+        tyre_2c = st.sidebar.selectbox(
+            "Шины, отрезок 3 (П2):",
+            compounds,
+            index=compounds.index("HARD"),
+            key="tyre_2c",
+        )
         pit_2b = st.sidebar.slider(
             "Пит-стоп 2 (П2):",
             pit_2a + 5,
@@ -851,9 +973,17 @@ def render_comparison(
             min(total_laps - 5, pit_2a + 15),
             key="pit_2b",
         )
-        stints_2 = make_stints((tyre_2a, tyre_2b, tyre_2c), (pit_2a, pit_2b), total_laps)
+        stints_2 = make_stints(
+            (tyre_2a, tyre_2b, tyre_2c),
+            (pit_2a, pit_2b),
+            total_laps,
+        )
     else:
-        stints_2 = make_stints((tyre_2a, tyre_2b), (pit_2a,), total_laps)
+        stints_2 = make_stints(
+            (tyre_2a, tyre_2b),
+            (pit_2a,),
+            total_laps,
+        )
 
     result_1 = evaluate_strategy(
         track=track,
@@ -886,9 +1016,23 @@ def render_comparison(
     st.subheader("Результат сравнения")
 
     col1, col2, col3 = st.columns(3)
-    col1.metric(driver_1_name, f"{result_1['total_time']:.2f} сек", f"{delta:+.2f} сек", delta_color="inverse")
-    col2.metric(driver_2_name, f"{result_2['total_time']:.2f} сек", f"{-delta:+.2f} сек", delta_color="inverse")
-    col3.metric("Быстрее по симуляции", winner.split(" (")[0], f"{winner_margin:.2f} сек")
+    col1.metric(
+        driver_1_name,
+        f"{result_1['total_time']:.2f} сек",
+        f"{delta:+.2f} сек",
+        delta_color="inverse",
+    )
+    col2.metric(
+        driver_2_name,
+        f"{result_2['total_time']:.2f} сек",
+        f"{-delta:+.2f} сек",
+        delta_color="inverse",
+    )
+    col3.metric(
+        "Быстрее по симуляции",
+        winner.split(" (")[0],
+        f"{winner_margin:.2f} сек",
+    )
 
     comparison_df = pd.DataFrame(
         [
@@ -896,7 +1040,11 @@ def render_comparison(
                 "Пилот": driver_1_name,
                 "Старт": start_1,
                 "Стратегия": " → ".join(c for c, _ in stints_1),
-                "Пит-стопы": ", ".join(str(p) for p in (pit_1a, pit_1b) if stop_count == 2) if stop_count == 2 else str(pit_1a),
+                "Пит-стопы": (
+                    ", ".join(str(p) for p in (pit_1a, pit_1b))
+                    if stop_count == 2
+                    else str(pit_1a)
+                ),
                 "Время гонки, сек": round(result_1["total_time"], 2),
                 "Монте-Карло, сек": round(result_1["mc_mean"], 2),
             },
@@ -904,7 +1052,11 @@ def render_comparison(
                 "Пилот": driver_2_name,
                 "Старт": start_2,
                 "Стратегия": " → ".join(c for c, _ in stints_2),
-                "Пит-стопы": ", ".join(str(p) for p in (pit_2a, pit_2b) if stop_count == 2) if stop_count == 2 else str(pit_2a),
+                "Пит-стопы": (
+                    ", ".join(str(p) for p in (pit_2a, pit_2b))
+                    if stop_count == 2
+                    else str(pit_2a)
+                ),
                 "Время гонки, сек": round(result_2["total_time"], 2),
                 "Монте-Карло, сек": round(result_2["mc_mean"], 2),
             },
@@ -925,8 +1077,24 @@ def render_comparison(
     lap_numbers = list(range(1, total_laps + 1))
     fig = go.Figure()
 
-    fig.add_trace(go.Scatter(x=lap_numbers, y=result_1["laps"], mode="lines", name=driver_1_name, line=dict(width=3)))
-    fig.add_trace(go.Scatter(x=lap_numbers, y=result_2["laps"], mode="lines", name=driver_2_name, line=dict(width=3)))
+    fig.add_trace(
+        go.Scatter(
+            x=lap_numbers,
+            y=result_1["laps"],
+            mode="lines",
+            name=driver_1_name,
+            line=dict(width=3),
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=lap_numbers,
+            y=result_2["laps"],
+            mode="lines",
+            name=driver_2_name,
+            line=dict(width=3),
+        )
+    )
 
     for pit in [p for p in (pit_1a, pit_1b if stop_count == 2 else None) if p]:
         fig.add_vline(x=pit, line_dash="dash", line_color="#ff4b45")
@@ -996,9 +1164,40 @@ def render_winner_predictor(
 ):
     st.subheader("🏆 Прогноз победителя гонки")
     st.write(
-        "Для каждого пилота подбирается лучшая стратегия с одним или двумя пит-стопами. "
+        "Сначала строится прогноз квалификации, затем для каждого пилота "
+        "подбирается лучшая стратегия с одним или двумя пит-стопами. "
         "Учитываются стартовая позиция, трафик и профиль команды."
     )
+
+    qualifying = predict_qualifying(
+        track=track,
+        drivers=drivers,
+        weather_name=weather_name,
+    )
+
+    st.subheader("⏱️ Прогноз квалификации")
+
+    quali_df = pd.DataFrame(qualifying)
+    quali_df = quali_df[
+        [
+            "Поз.",
+            "Пилот",
+            "Команда",
+            "Квалификационное время, сек",
+            "Отставание, сек",
+        ]
+    ]
+
+    st.dataframe(quali_df, use_container_width=True, hide_index=True)
+
+    st.download_button(
+        "📥 Скачать квалификацию CSV",
+        quali_df.to_csv(index=False).encode("utf-8-sig"),
+        file_name="f1_qualifying.csv",
+        mime="text/csv",
+    )
+
+    grid_order = quali_df["Пилот"].tolist()
 
     with st.spinner("Перебираю стратегии и считаю прогноз..."):
         predictions = predict_winner(
@@ -1009,14 +1208,26 @@ def render_winner_predictor(
             weather_change=weather_change,
             sc_prob=sc_prob,
             traffic_penalty=traffic_penalty,
+            grid_order=grid_order,
         )
 
     winner = predictions[0]
 
     col1, col2, col3 = st.columns(3)
-    col1.metric("Прогноз победителя", winner["driver"].split(" (")[0], f"старт P{winner['grid']}")
-    col2.metric("Лучшая стратегия", " → ".join(winner["compounds"]), f"пит: {', '.join(map(str, winner['pit_laps']))}")
-    col3.metric("Время гонки", f"{winner['total_time']:.2f} сек")
+    col1.metric(
+        "Прогноз победителя",
+        winner["driver"].split(" (")[0],
+        f"старт P{winner['grid']}",
+    )
+    col2.metric(
+        "Лучшая стратегия",
+        " → ".join(winner["compounds"]),
+        f"пит: {', '.join(map(str, winner['pit_laps']))}",
+    )
+    col3.metric(
+        "Время гонки",
+        f"{winner['total_time']:.2f} сек",
+    )
 
     st.success(
         f"По модели {winner['driver']} выигрывает гонку "
@@ -1040,7 +1251,11 @@ def render_winner_predictor(
                 "Пит-стопы": ", ".join(map(str, item["pit_laps"])),
                 "Время, сек": round(item["total_time"], 2),
                 "Отставание, сек": round(item["total_time"] - leader_time, 2),
-                "Монте-Карло, сек": round(item["mc_mean"], 2) if item["mc_mean"] is not None else "—",
+                "Монте-Карло, сек": (
+                    round(item["mc_mean"], 2)
+                    if item["mc_mean"] is not None
+                    else "—"
+                ),
             }
         )
 
@@ -1084,8 +1299,8 @@ def render_winner_predictor(
     st.plotly_chart(fig, use_container_width=True)
 
     st.caption(
-        "Прогноз основан на упрощённой модели. Он не учитывает квалификацию, "
-        "надёжность, штрафы и реальную тактику команд."
+        "Прогноз основан на упрощённой модели. Он не учитывает надёжность, "
+        "штрафы и реальную тактику команд."
     )
 
 
@@ -1107,13 +1322,31 @@ def main():
 
     st.sidebar.header("🌍 Общие настройки")
 
-    selected_track_name = st.sidebar.selectbox("Трасса:", list(tracks.keys()))
-    weather_name = st.sidebar.selectbox("Погода:", list(WEATHER.keys()))
+    selected_track_name = st.sidebar.selectbox(
+        "Трасса:",
+        list(tracks.keys()),
+    )
+    weather_name = st.sidebar.selectbox(
+        "Погода:",
+        list(WEATHER.keys()),
+    )
     track = tracks[selected_track_name]
     total_laps = track["laps"]
 
-    sc_prob = st.sidebar.slider("Вероятность Safety Car (%):", 0, 100, 60) / 100.0
-    traffic_penalty = st.sidebar.slider("Штраф за трафик, сек/круг:", 0.0, 0.5, 0.10, 0.01)
+    sc_prob = st.sidebar.slider(
+        "Вероятность Safety Car (%):",
+        0,
+        100,
+        60,
+    ) / 100.0
+
+    traffic_penalty = st.sidebar.slider(
+        "Штраф за трафик, сек/круг:",
+        0.0,
+        0.5,
+        0.10,
+        0.01,
+    )
 
     weather_change = None
     change_weather = st.sidebar.checkbox("Смена погоды по ходу гонки")
@@ -1137,12 +1370,18 @@ def main():
     )
 
     available_seasons = list(range(2026, 1999, -1))
-    season = st.sidebar.selectbox("Грид какого года:", available_seasons, key="selected_season")
+    season = st.sidebar.selectbox(
+        "Грид какого года:",
+        available_seasons,
+        key="selected_season",
+    )
 
     selected_grid = load_season_drivers(season)
 
     if not selected_grid:
-        selected_grid = dict(sorted(drivers_by_season.get(season, {}).items()))
+        selected_grid = dict(
+            sorted(drivers_by_season.get(season, {}).items())
+        )
 
     if not selected_grid and season == 2026:
         selected_grid = CURRENT_GRID_2026
